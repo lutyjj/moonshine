@@ -544,6 +544,7 @@ fn stream_start(info: &StreamInfo) -> StreamStart {
 			VideoFormat::H264 => "H.264",
 			VideoFormat::Hevc => "HEVC",
 			VideoFormat::Av1 => "AV1",
+			VideoFormat::PyroWave => "PyroWave",
 		}
 		.to_string(),
 		hdr: info.dynamic_range == VideoDynamicRange::Hdr,
@@ -578,6 +579,9 @@ fn codec_names(codecs: u32) -> Vec<String> {
 	}
 	if codecs & (healthcheck::CODEC_AV1_MAIN8 | healthcheck::CODEC_AV1_MAIN10) != 0 {
 		names.push("AV1".to_string());
+	}
+	if codecs & healthcheck::profiles_of(VideoFormat::PyroWave) != 0 {
+		names.push("PyroWave".to_string());
 	}
 	names
 }
@@ -1830,6 +1834,7 @@ fn stream_link(stream: BrowserStream, fec_percent: u8) -> StreamLink {
 				VideoFormat::H264 => VideoCodec::H264,
 				VideoFormat::Hevc => VideoCodec::Hevc,
 				VideoFormat::Av1 => VideoCodec::Av1,
+				VideoFormat::PyroWave => unreachable!("a browser never attaches to a PyroWave session"),
 			},
 			hdr,
 			width,

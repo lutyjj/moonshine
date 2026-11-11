@@ -9,7 +9,7 @@ Your keyboard, mouse, and controller inputs are sent back to the host so you can
 
 - **Isolated streaming sessions**: Each stream runs in its own compositor, completely separate from your desktop environment. Your host PC can still be used for other things while you stream.
 - **No monitor required**: Works on headless servers — no HDMI dummy plug needed.
-- **Hardware video encoding**: H.264, H.265, and AV1 encoding using the GPU.
+- **Hardware video encoding**: H.264, H.265, AV1, and PyroWave encoding using the GPU. PyroWave needs a Moonlight client that speaks its record framing, such as [Nonary's fork](https://github.com/Nonary/moonlight-qt), and a wired link with room for its bitrate, hundreds of megabits a second or more. SDR PyroWave is always BT.709, whatever matrix the client asks for, and its frames carry no colour tag, so the client must decode SDR as BT.709.
 - **HDR support**: True 10-bit HDR streaming for supported games.
 - **Full input support**: Mouse, keyboard, touchscreen, pen/stylus, and gamepad (including motion, touchpad, and haptics).
 - **Audio streaming**: Stereo and surround sound (5.1/7.1) with low-latency Opus encoding.
@@ -39,7 +39,7 @@ Your keyboard, mouse, and controller inputs are sent back to the host so you can
 
 1. **Linux only**, x86_64, with glibc 2.39 or newer (for example Ubuntu 24.04+, Debian 13+, Fedora 40+).
 1. **systemd**. Required for launching and managing application processes. Almost all modern Linux distributions include it by default.
-1. **A GPU with Vulkan video encoding**. NVIDIA RTX, AMD RDNA2+, or Intel Arc.
+1. **A GPU with Vulkan video encoding**. NVIDIA RTX, AMD RDNA2+, or Intel Arc. PyroWave only needs Vulkan compute.
 1. **Moonlight v6.0.0 or higher**. Compatibility with older versions or unofficial ports is not guaranteed.
 
 ## Installation
@@ -255,7 +255,7 @@ These commands are for Arch Linux. Other distributions have the same packages un
 
 ```sh
 # Build dependencies
-sudo pacman -S clang cmake jq libc++ rust
+sudo pacman -S clang cmake jq libc++ patch rust
 
 # Runtime dependencies
 sudo pacman -S gcc-libs glibc libevdev libxkbcommon mesa opus wayland xorg-xwayland

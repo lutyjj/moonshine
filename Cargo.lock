@@ -519,6 +519,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "bindgen"
+version = "0.73.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "787ef8ef523575546b106a58213d6e6b06198a05c2f757258c68a74273670cfa"
+dependencies = [
+ "bitflags",
+ "cexpr",
+ "clang-sys",
+ "proc-macro2",
+ "quote",
+ "regex",
+ "rustc-hash 2.1.3",
+ "shlex 2.0.1",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "bit-vec"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1998,7 +2015,7 @@ name = "inputtino-sys"
 version = "0.1.0"
 source = "git+https://github.com/games-on-whales/inputtino#d28ec79eb63324e68d73a7de22bcb5ff0a6f6bf8"
 dependencies = [
- "bindgen",
+ "bindgen 0.69.5",
  "cmake",
 ]
 
@@ -2418,6 +2435,7 @@ dependencies = [
  "pixelforge",
  "pixelforge-ash",
  "pulseaudio",
+ "pyrowave",
  "quinn-udp 0.6.1",
  "rcgen",
  "rsa",
@@ -3077,6 +3095,24 @@ name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
+
+[[package]]
+name = "pyrowave"
+version = "0.1.0"
+source = "git+https://github.com/lutyjj/pyrowave-rs?rev=21f8252e6c1539da67b468d8967508c3dbd0c3cf#21f8252e6c1539da67b468d8967508c3dbd0c3cf"
+dependencies = [
+ "pyrowave-sys",
+ "thiserror 2.0.19",
+]
+
+[[package]]
+name = "pyrowave-sys"
+version = "0.1.0"
+source = "git+https://github.com/lutyjj/pyrowave-rs?rev=21f8252e6c1539da67b468d8967508c3dbd0c3cf#21f8252e6c1539da67b468d8967508c3dbd0c3cf"
+dependencies = [
+ "bindgen 0.73.2",
+ "cmake",
+]
 
 [[package]]
 name = "qoi"

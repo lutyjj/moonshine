@@ -2,6 +2,9 @@
 members = [".", "tools", "ui"]
 resolver = "2"
 
+[workspace.dependencies]
+pyrowave = { git = "https://github.com/lutyjj/pyrowave-rs", rev = "21f8252e6c1539da67b468d8967508c3dbd0c3cf" }
+
 [workspace.package]
 version = "0.19.2"
 
@@ -58,6 +61,7 @@ notify-rust = "4.17.0"
 open = "5.3.5"
 opus = "0.3.1"
 pixelforge = { version = "0.14.1", features = ["dmabuf"] }
+pyrowave = { workspace = true, features = ["dmabuf"] }
 pulseaudio = "0.3.1"
 rcgen = "0.14.8"
 rsa = "0.9.10"
