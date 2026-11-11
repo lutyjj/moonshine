@@ -10,6 +10,8 @@ path = "src/bin/bench.rs"
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 moonshine = { path = "..", default-features = false }
+pyrowave.workspace = true
+socket2 = "0.6.4"
 async-shutdown = "0.2.2"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"

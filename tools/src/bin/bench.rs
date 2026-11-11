@@ -1,6 +1,9 @@
 use std::io::IsTerminal;
 use std::net::UdpSocket;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+mod decode_check;
 
 use async_shutdown::ShutdownManager;
 use clap::Parser;
@@ -73,6 +76,16 @@ struct Args {
 	/// Encode with full chroma resolution (4:4:4).
 	#[arg(long)]
 	yuv444: bool,
+
+	/// Reassemble received data shards and check frame completeness.
+	/// Sample PyroWave decoding; FEC recovery is not performed.
+	#[arg(long)]
+	decode_check: bool,
+
+	/// Write the last frame the decode check decoded to this Y4M file.
+	/// Implies `--decode-check`; needs `--codec pyrowave`, and one run to write it.
+	#[arg(long, value_name = "FILE", conflicts_with = "matrix")]
+	dump_frame: Option<PathBuf>,
 
 	/// Print per-frame stats to stderr instead of periodic summary.
 	#[arg(long)]
@@ -547,6 +560,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 		std::process::exit(1);
 	}
 
+	if args.dump_frame.is_some() && args.codec != "pyrowave" {
+		tracing::error!("--dump-frame needs --codec pyrowave: no other codec is decoded.");
+		std::process::exit(1);
+	}
+
 	// One set of Vulkan objects for every run, as in the server: matrix runs
 	// would otherwise reload the Vulkan driver for each run.
 	let gpu = GpuContext::new();
@@ -780,10 +798,34 @@ async fn run_benchmark(
 	// Send PING to the video socket so the packet handler learns the client
 	// address and actually transmits encoded frames over UDP (otherwise all
 	// packets are silently dropped waiting for a Moonlight client to connect).
-	if let Ok(ping_sock) = UdpSocket::bind("127.0.0.1:0") {
-		let _ = ping_sock.send_to(b"PING", video_address);
-		tracing::debug!("Sent PING to video socket at {video_address}");
-	}
+	let decode_check = if args.decode_check || args.dump_frame.is_some() {
+		let pyrowave = (video_format == VideoFormat::PyroWave).then(|| decode_check::PyroWaveStream {
+			format: pyrowave::VideoFormat {
+				width,
+				height,
+				chroma: if args.yuv444 {
+					pyrowave::ChromaSampling::Yuv444
+				} else {
+					pyrowave::ChromaSampling::Yuv420
+				},
+			},
+			fps: target_fps,
+			dump: args.dump_frame.clone(),
+		});
+		match decode_check::DecodeCheck::start(video_address, pyrowave) {
+			Ok(check) => Some(check),
+			Err(error) => {
+				let _ = session_manager.stop_session().await;
+				return Err(error.into());
+			},
+		}
+	} else {
+		if let Ok(ping_sock) = UdpSocket::bind("127.0.0.1:0") {
+			let _ = ping_sock.send_to(b"PING", video_address);
+			tracing::debug!("Sent PING to video socket at {video_address}");
+		}
+		None
+	};
 
 	tracing::info!("Session active. Collecting stats...");
 
@@ -876,9 +918,21 @@ async fn run_benchmark(
 		total.print_summary("Session")
 	};
 
+	let check_result = decode_check.map(|check| check.finish());
 	tracing::info!("Stopping session...");
 	let _ = session_manager.stop_session().await;
 
+	if !interrupted && let Some(result) = check_result {
+		let report = result?;
+		tracing::info!(
+			"Decode check [{} frames expected, {} complete, {} of {} sampled frames decoded]",
+			report.received,
+			report.complete,
+			report.decoded,
+			report.decode_attempts
+		);
+		report.validate(video_format == VideoFormat::PyroWave)?;
+	}
 	tracing::info!("Done.");
 	// A session without frames is reported as such; the caller makes it a
 	// failure.
