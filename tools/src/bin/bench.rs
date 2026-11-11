@@ -1,6 +1,9 @@
 use std::io::IsTerminal;
 use std::net::UdpSocket;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+mod decode_check;
 
 use async_shutdown::ShutdownManager;
 use clap::Parser;
@@ -73,6 +76,16 @@ struct Args {
 	/// Encode with full chroma resolution (4:4:4).
 	#[arg(long)]
 	yuv444: bool,
+
+	/// Reassemble received data shards and check frame completeness.
+	/// Sample PyroWave decoding; FEC recovery is not performed.
+	#[arg(long)]
+	decode_check: bool,
+
+	/// Write the last frame the decode check decoded to this Y4M file.
+	/// Implies `--decode-check`; needs `--codec pyrowave`, and one run to write it.
+	#[arg(long, value_name = "FILE", conflicts_with = "matrix")]
+	dump_frame: Option<PathBuf>,
 
 	/// Print per-frame stats to stderr instead of periodic summary.
 	#[arg(long)]
@@ -564,6 +577,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 		std::process::exit(1);
 	}
 
+	if args.dump_frame.is_some() && args.codec != "pyrowave" {
+		tracing::error!("--dump-frame needs --codec pyrowave: no other codec is decoded.");
+		std::process::exit(1);
+	}
+
 	// One set of Vulkan objects for every run, as in the server: matrix runs
 	// would otherwise reload the Vulkan driver for each run.
 	let gpu = GpuContext::new();
@@ -822,10 +840,34 @@ async fn run_benchmark(
 	// Send PING to the video socket so the packet handler learns the client
 	// address and actually transmits encoded frames over UDP (otherwise all
 	// packets are silently dropped waiting for a Moonlight client to connect).
-	if let Ok(ping_sock) = UdpSocket::bind("127.0.0.1:0") {
-		let _ = ping_sock.send_to(b"PING", video_address);
-		tracing::debug!("Sent PING to video socket at {video_address}");
-	}
+	let decode_check = if args.decode_check || args.dump_frame.is_some() {
+		let pyrowave = (video_format == VideoFormat::PyroWave).then(|| decode_check::PyroWaveStream {
+			format: pyrowave::VideoFormat {
+				width,
+				height,
+				chroma: if args.yuv444 {
+					pyrowave::ChromaSampling::Yuv444
+				} else {
+					pyrowave::ChromaSampling::Yuv420
+				},
+			},
+			fps: target_fps,
+			dump: args.dump_frame.clone(),
+		});
+		match decode_check::DecodeCheck::start(video_address, pyrowave) {
+			Ok(check) => Some(check),
+			Err(error) => {
+				let _ = session_manager.stop_session().await;
+				return Err(error.into());
+			},
+		}
+	} else {
+		if let Ok(ping_sock) = UdpSocket::bind("127.0.0.1:0") {
+			let _ = ping_sock.send_to(b"PING", video_address);
+			tracing::debug!("Sent PING to video socket at {video_address}");
+		}
+		None
+	};
 
 	tracing::info!("Session active. Collecting stats...");
 
@@ -918,9 +960,16 @@ async fn run_benchmark(
 		total.print_summary("Session")
 	};
 
+	let check_result = decode_check.map(|check| check.finish());
 	tracing::info!("Stopping session...");
 	let _ = session_manager.stop_session().await;
 
+	apply_decode_check(
+		check_result,
+		duration,
+		interrupted,
+		video_format == VideoFormat::PyroWave,
+	)?;
 	tracing::info!("Done.");
 	// A session without frames is reported as such; the caller makes it a
 	// failure.
@@ -934,11 +983,36 @@ async fn run_benchmark(
 	})
 }
 
+fn apply_decode_check(
+	check_result: Option<std::io::Result<decode_check::Report>>,
+	duration: u64,
+	interrupted: bool,
+	check_decoded: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+	let Some(result) = check_result else {
+		return Ok(());
+	};
+	// Always surface worker errors/panics and --dump-frame write failures, even on Ctrl+C.
+	let report = result?;
+	// When --duration is 0 ("run until Ctrl+C"), Ctrl+C is the normal end of the run.
+	if !interrupted || duration == 0 {
+		tracing::info!(
+			"Decode check [{} frames expected, {} complete, {} of {} sampled frames decoded]",
+			report.received,
+			report.complete,
+			report.decoded,
+			report.decode_attempts
+		);
+		report.validate(check_decoded)?;
+	}
+	Ok(())
+}
+
 fn print_matrix_summary(reports: &[RunReport]) {
 	tracing::info!("Moonshine benchmark matrix summary");
 	tracing::info!("Latency distributions (us): values are avg/p50/p95/p99/max");
 	tracing::info!(
-		"  {:<8} {:<10} {:>6} {:<5} {:<11} {:>7} {:>7} {:>8}  {:>24}  {:>24}  {:>24}",
+		"  {:<8} {:<10} {:>6} {:<8} {:<11} {:>7} {:>7} {:>8}  {:>24}  {:>24}  {:>24}",
 		"label",
 		"resolution",
 		"target",
@@ -961,7 +1035,7 @@ fn print_matrix_summary(reports: &[RunReport]) {
 					"interrupted"
 				};
 				tracing::info!(
-					"  {:<8} {:<10} {:>6} {:<5} {:<11} {:>7} {:>7.1} {:>8.2}  {:>24}  {:>24}  {:>24}",
+					"  {:<8} {:<10} {:>6} {:<8} {:<11} {:>7} {:>7.1} {:>8.2}  {:>24}  {:>24}  {:>24}",
 					report.resolution_label,
 					report.resolution,
 					report.target_fps,
@@ -982,7 +1056,7 @@ fn print_matrix_summary(reports: &[RunReport]) {
 					"interrupted"
 				};
 				tracing::info!(
-					"  {:<8} {:<10} {:>6} {:<5} {:<11}",
+					"  {:<8} {:<10} {:>6} {:<8} {:<11}",
 					report.resolution_label,
 					report.resolution,
 					report.target_fps,
@@ -992,7 +1066,7 @@ fn print_matrix_summary(reports: &[RunReport]) {
 			},
 			RunStatus::Failed(err) => {
 				tracing::info!(
-					"  {:<8} {:<10} {:>6} {:<5} failed: {}",
+					"  {:<8} {:<10} {:>6} {:<8} failed: {}",
 					report.resolution_label,
 					report.resolution,
 					report.target_fps,
@@ -1005,7 +1079,7 @@ fn print_matrix_summary(reports: &[RunReport]) {
 
 	tracing::info!("Hardware timing (us/frame): GPU timestamp samples only; unavailable means unsupported, not zero");
 	tracing::info!(
-		"  {:<8} {:<10} {:>6} {:<5} {:>8} {:>20} {:>20}",
+		"  {:<8} {:<10} {:>6} {:<8} {:>8} {:>20} {:>20}",
 		"label",
 		"resolution",
 		"target",
@@ -1023,7 +1097,7 @@ fn print_matrix_summary(reports: &[RunReport]) {
 				)
 			};
 			tracing::info!(
-				"  {:<8} {:<10} {:>6} {:<5} {:>8} {:>20} {:>20}",
+				"  {:<8} {:<10} {:>6} {:<8} {:>8} {:>20} {:>20}",
 				report.resolution_label,
 				report.resolution,
 				report.target_fps,
@@ -1039,7 +1113,7 @@ fn print_matrix_summary(reports: &[RunReport]) {
 		"Average pipeline breakdown (us/frame): additive stages; delta = total - accounted; queue_diag is included in enc_wait"
 	);
 	tracing::info!(
-		"  {:<8} {:<10} {:>6} {:<5} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>10} {:>8} {:>8} {:>6}",
+		"  {:<8} {:<10} {:>6} {:<8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>10} {:>8} {:>8} {:>6}",
 		"label",
 		"resolution",
 		"target",
@@ -1059,7 +1133,7 @@ fn print_matrix_summary(reports: &[RunReport]) {
 	for report in reports {
 		if let RunStatus::Ok(Some(summary)) | RunStatus::Interrupted(Some(summary)) = &report.status {
 			tracing::info!(
-				"  {:<8} {:<10} {:>6} {:<5} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>10.0} {:>8.0} {:>8.0} {:>6}",
+				"  {:<8} {:<10} {:>6} {:<8} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>10.0} {:>8.0} {:>8.0} {:>6}",
 				report.resolution_label,
 				report.resolution,
 				report.target_fps,
@@ -1254,5 +1328,42 @@ mod json_output_tests {
 		assert_eq!(value["runs"][0]["error"], "encoder unavailable");
 		assert_eq!(value["runs"][1]["status"], "no_frames");
 		assert!(value["runs"][1]["summary"].is_null());
+	}
+
+	#[test]
+	fn decode_check_validates_on_unbounded_ctrl_c_and_propagates_io_errors() {
+		use super::apply_decode_check;
+		use super::decode_check::Report;
+		use std::io;
+
+		// --duration 0 stopped via Ctrl+C must still fail on incomplete or undecoded streams.
+		let failing = Report {
+			received: 10,
+			complete: 9,
+			decode_attempts: 2,
+			decoded: 2,
+		};
+		assert!(apply_decode_check(Some(Ok(failing)), 0, true, true).is_err());
+
+		let passing = Report {
+			received: 10,
+			complete: 10,
+			decode_attempts: 2,
+			decoded: 2,
+		};
+		assert!(apply_decode_check(Some(Ok(passing)), 0, true, true).is_ok());
+
+		// Worker or --dump-frame I/O errors must never be swallowed on Ctrl+C, timed or unbounded.
+		assert!(apply_decode_check(Some(Err(io::Error::other("dump write failed"))), 0, true, true).is_err());
+		assert!(apply_decode_check(Some(Err(io::Error::other("dump write failed"))), 10, true, true).is_err());
+
+		// Early Ctrl+C on a timed run skips frame-completeness validation when no worker error occurred.
+		let partial = Report {
+			received: 0,
+			complete: 0,
+			decode_attempts: 0,
+			decoded: 0,
+		};
+		assert!(apply_decode_check(Some(Ok(partial)), 10, true, true).is_ok());
 	}
 }
