@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
@@ -201,6 +202,11 @@ impl InitializedSession {
 
 	pub(crate) fn context(&self) -> &SessionContext {
 		&self.context
+	}
+
+	/// The address the video stream listens on for its client's PING.
+	pub(crate) fn video_address(&self) -> SocketAddr {
+		self.video_stream.local_addr()
 	}
 
 	/// Launch the session — starts the compositor and application, but does not start streams.

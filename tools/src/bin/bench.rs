@@ -714,7 +714,7 @@ async fn run_benchmark(
 	};
 
 	tracing::info!("Initializing session...");
-	session_manager
+	let video_address = session_manager
 		.initialize_session(session_ctx)
 		.await
 		.map_err(|_| boxed_error("Failed to initialize session"))?;
@@ -770,10 +770,9 @@ async fn run_benchmark(
 	// Send PING to the video socket so the packet handler learns the client
 	// address and actually transmits encoded frames over UDP (otherwise all
 	// packets are silently dropped waiting for a Moonlight client to connect).
-	let ping_addr: std::net::SocketAddr = "127.0.0.1:47998".parse().unwrap();
 	if let Ok(ping_sock) = UdpSocket::bind("127.0.0.1:0") {
-		let _ = ping_sock.send_to(b"PING", ping_addr);
-		tracing::debug!("Sent PING to video socket at {ping_addr}");
+		let _ = ping_sock.send_to(b"PING", video_address);
+		tracing::debug!("Sent PING to video socket at {video_address}");
 	}
 
 	tracing::info!("Session active. Collecting stats...");

@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -555,6 +556,7 @@ impl VideoStreamHandle {
 
 pub(crate) struct VideoStream {
 	socket: UdpGsoSocket,
+	local_addr: SocketAddr,
 	frames: CompositorFrames,
 	gpu: GpuContext,
 	hdr_metadata_tx: watch::Sender<HdrModeState>,
@@ -575,20 +577,24 @@ impl VideoStream {
 
 		let socket = UdpGsoSocket::new(&address, config.port).await?;
 
-		tracing::debug!(
-			"Listening for video messages on {}",
-			socket
-				.local_addr()
-				.map_err(|e| tracing::warn!("Failed to get local address associated with video socket: {e}"))?
-		);
+		let local_addr = socket
+			.local_addr()
+			.map_err(|e| tracing::warn!("Failed to get local address associated with video socket: {e}"))?;
+		tracing::debug!("Listening for video messages on {local_addr}");
 
 		Ok(Self {
 			socket,
+			local_addr,
 			frames,
 			gpu,
 			hdr_metadata_tx,
 			stats_tx,
 		})
+	}
+
+	/// The address the stream listens on for its client's PING.
+	pub fn local_addr(&self) -> SocketAddr {
+		self.local_addr
 	}
 
 	#[allow(clippy::too_many_arguments)]
@@ -601,6 +607,7 @@ impl VideoStream {
 	) -> Result<VideoStreamHandle, ()> {
 		let Self {
 			socket,
+			local_addr: _,
 			frames,
 			gpu,
 			hdr_metadata_tx,
