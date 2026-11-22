@@ -1,4 +1,5 @@
 use crate::sandbox::SandboxConfig;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -405,8 +406,10 @@ impl SessionManager {
 
 	/// Initialize a new session with the provided context.
 	///
-	/// The session is not launched until `launch_session` is called.
-	pub async fn initialize_session(&self, mut context: SessionContext) -> Result<(), ()> {
+	/// The session is not launched until `launch_session` is called. Returns the address its
+	/// video stream listens on for the client's PING, whose port differs from the configured one
+	/// when that is 0.
+	pub async fn initialize_session(&self, mut context: SessionContext) -> Result<SocketAddr, ()> {
 		let mut guard = self.inner.lock().await;
 
 		if guard.session.is_some() || guard.keys_tx.is_some() {
@@ -449,6 +452,7 @@ impl SessionManager {
 			sandbox,
 		)
 		.await?;
+		let video_address = session.video_address();
 		guard.session = Some(SessionState::Initialized(session));
 		guard.session_started = Some(SystemTime::now());
 
@@ -457,7 +461,7 @@ impl SessionManager {
 
 		// Set the keys sender here so that it is not set if session initialization failed.
 		guard.keys_tx = Some(tx);
-		Ok(())
+		Ok(video_address)
 	}
 
 	/// Launch the session by starting the compositor and application, but don't start streams until RTSP ANNOUNCE is received.
