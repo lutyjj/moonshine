@@ -131,6 +131,7 @@ async fn main() -> Result<(), ()> {
 
 	// HDR is only advertised when both the probe detects HDR-capable formats and the user enabled it in the configuration.
 	let hdr_supported = hdr_supported && config.compositor.hdr;
+	let supported_codecs = healthcheck::filter_hdr_codecs(supported_codecs, hdr_supported);
 
 	let shutdown = ShutdownManager::new();
 	tokio::spawn({

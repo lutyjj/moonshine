@@ -1325,6 +1325,17 @@ struct PacketConsumer {
 	task: tokio::task::JoinHandle<()>,
 }
 
+impl PacketConsumer {
+	/// Close the submission channel and wait for the consumer task to drain
+	/// every queued frame before returning.
+	fn finish(self, runtime: &tokio::runtime::Handle) {
+		drop(self.frame_ctx_tx);
+		if let Err(e) = runtime.block_on(self.task) {
+			tracing::warn!("Packet consumer task panicked: {e:?}");
+		}
+	}
+}
+
 impl VideoPipelineInner {
 	/// Spawn the packet consumer for this stream on the main runtime.
 	///
@@ -1596,5 +1607,97 @@ mod tests {
 			.unwrap();
 		assert_eq!(in_flight.load(Ordering::Relaxed), 0);
 		assert!(frames.is_closed());
+	}
+
+	#[tokio::test]
+	async fn consumer_finish_drains_frames_before_stream_stopped() {
+		let (frames, input) = mpsc::channel(4);
+		let (output, mut packets) = mpsc::channel(4);
+		let stats = StatsSender::new(8);
+		let mut reports = stats.subscribe();
+		let in_flight = Arc::new(AtomicUsize::new(2));
+		let consumer = PacketConsumer {
+			frame_ctx_tx: frames,
+			in_flight: in_flight.clone(),
+			send_queue: output.downgrade(),
+			task: start_consumer(input, output, stats.clone(), in_flight.clone()),
+		};
+		let handle = tokio::runtime::Handle::current();
+		let stopped = StreamStoppedOnDrop(stats.clone());
+		consumer.frame_ctx_tx.send(ready_frame(Instant::now())).await.unwrap();
+		consumer.frame_ctx_tx.send(ready_frame(Instant::now())).await.unwrap();
+		// Drain and join the consumer on a blocking thread (mirroring the encode thread),
+		// then drop StreamStoppedOnDrop: every Frame event must precede Stopped.
+		tokio::task::spawn_blocking(move || {
+			consumer.finish(&handle);
+			drop(stopped);
+		})
+		.await
+		.unwrap();
+		assert!(matches!(reports.recv().await.unwrap(), StreamEvent::Frame(_)));
+		assert!(matches!(reports.recv().await.unwrap(), StreamEvent::Frame(_)));
+		assert!(matches!(reports.recv().await.unwrap(), StreamEvent::Stopped));
+		// Drain packets so in_flight drops to zero.
+		while packets.recv().await.is_some() {}
+		assert_eq!(in_flight.load(Ordering::Relaxed), 0);
+	}
+
+	#[tokio::test]
+	async fn ready_frame_with_record_layout_adds_critical_fec() {
+		let (frames, input) = mpsc::channel(2);
+		let (output, mut packets) = mpsc::channel(2);
+		let (_, keys) = watch::channel(SessionKeyData {
+			remote_input_key: Vec::new(),
+			remote_input_key_id: 0,
+		});
+		let (idr, _) = broadcast::channel(1);
+		let in_flight = Arc::new(AtomicUsize::new(1));
+		let consumer = tokio::spawn(run_packet_consumer(
+			input,
+			output,
+			StatsSender::new(2),
+			in_flight.clone(),
+			idr,
+			Packetizer::new(false, keys),
+			VideoStreamContext {
+				fps: 60,
+				packet_size: 80,
+				minimum_fec_packets: 2,
+				..Default::default()
+			},
+			VideoStreamConfig {
+				fec_percentage: 20,
+				..Default::default()
+			},
+			watch::channel(VideoSink::GameStream).1,
+		));
+		// Payload size is 80 - 16 = 64 bytes; first payload holds 56 bytes after the 8-byte frame header.
+		let layout = super::super::pyrowave_framing::RecordLayout {
+			critical_packets: 2,
+			record_starts: vec![true, true, true],
+		};
+		frames
+			.send(ConsumerMessage::Frame(
+				FrameContext::immediate(Instant::now()),
+				PendingFrame::Ready(EncoderOutput {
+					data: Bytes::from(vec![0xAB; 56 + 64 + 64]),
+					frame_type: FrameType::Key,
+					record_layout: Some(Arc::new(layout)),
+				}),
+			))
+			.await
+			.unwrap();
+		drop(frames);
+		consumer.await.unwrap();
+		let (_, BatchPayload::Shards(batch)) = packets.recv().await.unwrap().into_parts() else {
+			panic!("expected shards");
+		};
+		// Block 0: 2 critical data shards + 2 minimum parity shards; Block 1: 1 unprotected detail shard.
+		assert_eq!(batch.shard_count(), 5);
+		let first = &batch.as_bytes()[..batch.shard_size()];
+		// Short frame header bytes 6..8 carry critical_packets = 2.
+		assert_eq!(u16::from_le_bytes(first[38..40].try_into().unwrap()), 2);
+		// NV extraFlags (offset 16 + 9 = 25) carries 0x80 record-start bit on data shard 0.
+		assert_eq!(first[25] & 0x80, 0x80);
 	}
 }

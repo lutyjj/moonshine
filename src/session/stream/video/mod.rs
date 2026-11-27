@@ -63,7 +63,7 @@ pub struct VideoStreamConfig {
 	/// A PyroWave stream protects only the packets a frame can't be decoded
 	/// without. Losing any other packet costs that frame some detail. They
 	/// are protected only when the packet's payload, its size less 16 bytes,
-	/// is a multiple of 4 bytes, and fit one Reed-Solomon block with their
+	/// is a multiple of 4 bytes, and they fit one Reed-Solomon block with their
 	/// parity; otherwise nothing is.
 	pub fec_percentage: u8,
 

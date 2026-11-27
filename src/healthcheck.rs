@@ -71,6 +71,15 @@ pub const CODEC_PYROWAVE_444: u32 = 0x01000000;
 pub const CODEC_PYROWAVE_HDR10: u32 = 0x02000000;
 pub const CODEC_PYROWAVE_HDR10_444: u32 = 0x04000000;
 
+/// Clear HDR10-only codec bits when HDR is disabled.
+pub fn filter_hdr_codecs(supported_codecs: u32, hdr_supported: bool) -> u32 {
+	if hdr_supported {
+		supported_codecs
+	} else {
+		supported_codecs & !(CODEC_PYROWAVE_HDR10 | CODEC_PYROWAVE_HDR10_444)
+	}
+}
+
 /// Every profile bit of `format`.
 pub fn profiles_of(format: VideoFormat) -> u32 {
 	match format {
@@ -1477,5 +1486,20 @@ mod tests {
 		check_codecs(&mut report, None, 0);
 		assert!(!report.all_fatal_passed);
 		assert_eq!(report.supported_codecs, 0);
+	}
+
+	#[test]
+	fn filter_hdr_codecs_clears_pyrowave_hdr10_only_when_hdr_disabled() {
+		let all = CODEC_H264
+			| CODEC_HEVC_MAIN10
+			| CODEC_PYROWAVE
+			| CODEC_PYROWAVE_444
+			| CODEC_PYROWAVE_HDR10
+			| CODEC_PYROWAVE_HDR10_444;
+		assert_eq!(filter_hdr_codecs(all, true), all);
+		assert_eq!(
+			filter_hdr_codecs(all, false),
+			CODEC_H264 | CODEC_HEVC_MAIN10 | CODEC_PYROWAVE | CODEC_PYROWAVE_444
+		);
 	}
 }

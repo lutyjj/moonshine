@@ -26,8 +26,8 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 use super::dmabuf::{DmaBufPlane, ImportParams, same_buffer};
 use super::{
-	ConsumerMessage, EncoderOutput, FrameContext, MAX_FRAMES_IN_FLIGHT, PacketBatch, PacketConsumer, PendingFrame,
-	VideoPipelineInner, drm_fourcc_to_input, fence, forward_hdr_state, warn_dropping_captures,
+	ConsumerMessage, EncoderOutput, FrameContext, MAX_FRAMES_IN_FLIGHT, PacketBatch, PendingFrame, VideoPipelineInner,
+	fence, forward_hdr_state, warn_dropping_captures,
 };
 use crate::session::compositor::CompositorFrames;
 use crate::session::compositor::frame::{FrameColorSpace, HdrModeState, color_space, hdr_metadata};
@@ -58,6 +58,20 @@ pub(super) struct PyroWaveEncoder {
 	range: YcbcrRange,
 	critical_blocks: usize,
 	imports: HashMap<RawFd, Import>,
+}
+
+/// Map a DRM fourcc to the Vulkan format PyroWave's scaler accepts.
+///
+/// Unlike pixelforge's fallback mapper, unknown fourccs return `None` so an
+/// unsupported buffer is rejected instead of imported with wrong channels.
+fn drm_fourcc_to_vk(fourcc: u32) -> Option<vk::Format> {
+	match fourcc {
+		0x34324241 | 0x34324258 => Some(vk::Format::R8G8B8A8_UNORM), // ABGR/XBGR8888
+		0x34325241 | 0x34325258 => Some(vk::Format::B8G8R8A8_UNORM), // ARGB/XRGB8888
+		0x30334241 | 0x30334258 => Some(vk::Format::A2B10G10R10_UNORM_PACK32), // ABGR/XBGR2101010
+		0x48344241 | 0x48344258 => Some(vk::Format::R16G16B16A16_SFLOAT), // ABGR/XBGR16161616F
+		_ => None,
+	}
 }
 
 impl PyroWaveEncoder {
@@ -123,12 +137,16 @@ impl PyroWaveEncoder {
 				modifier: u64::from(dmabuf.format().modifier),
 			})
 			.collect();
-		let plane = planes[0];
+		let Some(&plane) = planes.first() else {
+			return Err("PyroWave buffer has no planes".to_string());
+		};
 		let handle = dmabuf.handles().next().expect("a plane");
 		if planes.len() > 4 || dmabuf.handles().any(|fd| !same_buffer(fd, handle)) {
 			return Err("PyroWave requires all planes in one buffer".to_string());
 		}
-		let (_, vk_format) = drm_fourcc_to_input(dmabuf.format().code as u32);
+		let Some(vk_format) = drm_fourcc_to_vk(dmabuf.format().code as u32) else {
+			return Err("PyroWave cannot scale this buffer format".to_string());
+		};
 		let params = ImportParams::new(dmabuf.width(), dmabuf.height(), vk_format, &planes);
 		let now = Instant::now();
 		self.imports
@@ -147,15 +165,6 @@ impl PyroWaveEncoder {
 		// A recycled fd or a changed layout.
 		self.imports.remove(&plane.fd);
 
-		if !matches!(
-			vk_format,
-			vk::Format::R8G8B8A8_UNORM
-				| vk::Format::A2B10G10R10_UNORM_PACK32
-				| vk::Format::R16G16B16A16_SFLOAT
-				| vk::Format::B8G8R8A8_UNORM
-		) {
-			return Err("PyroWave cannot scale this buffer format".to_string());
-		}
 		// SAFETY: the exported buffer is retained until this frame is consumed.
 		let borrowed = unsafe { BorrowedFd::borrow_raw(plane.fd) };
 		let identity = borrowed.try_clone_to_owned().map_err(|e| e.to_string())?;
@@ -280,7 +289,9 @@ pub(crate) fn probe(dmabufs: &[Dmabuf], chroma: VideoChromaSampling, range: Vide
 }
 
 fn frame_budget(bitrate: usize, fps: u32, capacity: usize) -> usize {
-	(bitrate / fps.max(1) as usize / 8).min(capacity)
+	// PyroWave rounds maximum_bitstream_size down to a 4-byte boundary and
+	// rejects 0 with INVALID_ARGUMENT, so keep a 4-byte floor when capacity allows.
+	(bitrate / fps.max(1) as usize / 8).min(capacity).max(4.min(capacity))
 }
 
 impl VideoPipelineInner {
@@ -306,12 +317,7 @@ impl VideoPipelineInner {
 		let frame_interval =
 			Duration::try_from_secs_f64(1.0 / ctx.fps as f64).map_err(|_| "PyroWave frame rate must be nonzero")?;
 
-		let PacketConsumer {
-			frame_ctx_tx,
-			in_flight,
-			send_queue,
-			task: consumer,
-		} = self.spawn_packet_consumer(&runtime, packet_tx, stats_tx, idr_tx, sink);
+		let consumer = self.spawn_packet_consumer(&runtime, packet_tx, stats_tx, idr_tx, sink);
 
 		let capacity = Packetizer::pyrowave_frame_capacity(ctx.packet_size, self.config.fec_percentage > 0);
 		let critical_blocks = encoder.critical_blocks;
@@ -333,6 +339,7 @@ impl VideoPipelineInner {
 		let mut framing_failures = 0u32;
 		// Set by a reset or IDR request until the next frame goes out.
 		let mut resend = false;
+		let mut result = Ok(());
 
 		'encoding: while !stop_session_manager.is_shutdown_triggered() {
 			// Every PyroWave frame is a key frame, so a reset or IDR request only
@@ -348,7 +355,8 @@ impl VideoPipelineInner {
 			if let Some(epoch) = pending_reset {
 				tracing::debug!("Stream reset requested");
 				resend = true;
-				if frame_ctx_tx
+				if consumer
+					.frame_ctx_tx
 					.blocking_send(ConsumerMessage::ResetCounters(epoch))
 					.is_err()
 				{
@@ -371,13 +379,14 @@ impl VideoPipelineInner {
 					}
 					// Answer recovery requests even when the captured image is static.
 					if let Some(previous) = &last_frame
-						&& resend && in_flight.load(Ordering::Relaxed) < MAX_FRAMES_IN_FLIGHT
+						&& resend && consumer.in_flight.load(Ordering::Relaxed) < MAX_FRAMES_IN_FLIGHT
 					{
 						let now = Instant::now();
 						let context = FrameContext::immediate(now);
-						in_flight.fetch_add(1, Ordering::Relaxed);
+						consumer.in_flight.fetch_add(1, Ordering::Relaxed);
 						let packet = previous.clone();
-						if frame_ctx_tx
+						if consumer
+							.frame_ctx_tx
 							.blocking_send(ConsumerMessage::Frame(context, PendingFrame::Ready(packet)))
 							.is_err()
 						{
@@ -394,8 +403,8 @@ impl VideoPipelineInner {
 				},
 			};
 
-			if in_flight.load(Ordering::Relaxed) >= MAX_FRAMES_IN_FLIGHT {
-				warn_dropping_captures(&send_queue, &mut last_drop_warn);
+			if consumer.in_flight.load(Ordering::Relaxed) >= MAX_FRAMES_IN_FLIGHT {
+				warn_dropping_captures(&consumer.send_queue, &mut last_drop_warn);
 				continue;
 			}
 
@@ -421,7 +430,8 @@ impl VideoPipelineInner {
 					// A failed encode may still be reading the frame, so the encoder
 					// and its device go before the frame's buffer returns to the pool.
 					drop(encoder);
-					return Err(format!("PyroWave could not encode a frame in {budget} bytes: {error}"));
+					result = Err(format!("PyroWave could not encode a frame in {budget} bytes: {error}"));
+					break 'encoding;
 				},
 			};
 			// Encoding is synchronous. Return the pool slot only after the GPU read.
@@ -441,9 +451,10 @@ impl VideoPipelineInner {
 				Err(error) => {
 					framing_failures += 1;
 					if framing_failures >= ctx.fps {
-						return Err(format!(
+						result = Err(format!(
 							"PyroWave framing failed {framing_failures} frames in a row: {error}"
 						));
+						break 'encoding;
 					}
 					if last_framing_warn.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(1)) {
 						tracing::warn!("Dropping a PyroWave frame: {error}");
@@ -476,14 +487,15 @@ impl VideoPipelineInner {
 				hdr_metadata: None,
 				content: Some(input),
 			};
-			in_flight.fetch_add(1, Ordering::Relaxed);
+			consumer.in_flight.fetch_add(1, Ordering::Relaxed);
 			let packet = EncoderOutput {
 				data: Bytes::from(framed.data),
 				frame_type: FrameType::Key,
 				record_layout: Some(Arc::new(framed.layout)),
 			};
 			last_frame = Some(packet.clone());
-			if frame_ctx_tx
+			if consumer
+				.frame_ctx_tx
 				.blocking_send(ConsumerMessage::Frame(context, PendingFrame::Ready(packet)))
 				.is_err()
 			{
@@ -493,11 +505,10 @@ impl VideoPipelineInner {
 			resend = false;
 		}
 
-		drop(frame_ctx_tx);
-		if let Err(e) = runtime.block_on(consumer) {
-			tracing::warn!("Packet consumer task panicked: {e:?}");
-		}
-		Ok(())
+		// Always drain and join the consumer before returning so StreamStoppedOnDrop
+		// cannot publish StreamEvent::Stopped while frames are still being emitted.
+		consumer.finish(&runtime);
+		result
 	}
 }
 
@@ -513,5 +524,31 @@ mod tests {
 	#[test]
 	fn budget_is_capped_by_the_packet_limit() {
 		assert_eq!(frame_budget(10_000_000_000, 60, 2_000_000), 2_000_000);
+	}
+
+	#[test]
+	fn budget_keeps_a_four_byte_floor() {
+		assert_eq!(frame_budget(0, 60, 2_000_000), 4);
+		assert_eq!(frame_budget(1_000, 120, 2_000_000), 4);
+		assert_eq!(frame_budget(0, 60, 2), 2);
+	}
+
+	#[test]
+	fn drm_fourcc_to_vk_accepts_only_supported_formats() {
+		for (fourcc, expected) in [
+			(0x34324241, vk::Format::R8G8B8A8_UNORM),
+			(0x34324258, vk::Format::R8G8B8A8_UNORM),
+			(0x34325241, vk::Format::B8G8R8A8_UNORM),
+			(0x34325258, vk::Format::B8G8R8A8_UNORM),
+			(0x30334241, vk::Format::A2B10G10R10_UNORM_PACK32),
+			(0x30334258, vk::Format::A2B10G10R10_UNORM_PACK32),
+			(0x48344241, vk::Format::R16G16B16A16_SFLOAT),
+			(0x48344258, vk::Format::R16G16B16A16_SFLOAT),
+		] {
+			assert_eq!(drm_fourcc_to_vk(fourcc), Some(expected));
+		}
+		for unsupported in [0x30335241, 0x30335258, 0x34324152, 0xDEADBEEF] {
+			assert_eq!(drm_fourcc_to_vk(unsupported), None);
+		}
 	}
 }
