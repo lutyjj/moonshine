@@ -4,7 +4,7 @@ These commands are for Arch Linux. Other distributions have the same packages un
 
 ```sh
 # Build dependencies
-sudo pacman -S clang cmake jq libc++ rust
+sudo pacman -S clang cmake jq libc++ patch rust
 
 # Runtime dependencies
 sudo pacman -S gcc-libs glibc libevdev libxkbcommon mesa opus wayland xorg-xwayland bubblewrap

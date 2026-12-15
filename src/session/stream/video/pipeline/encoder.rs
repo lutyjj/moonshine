@@ -6,7 +6,10 @@
 //! encode their last frame again). Its encoder takes no new source or colour once made, so it is
 //! made again when a frame's format or colour changes.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use bytes::Bytes;
 
 use pixelforge::pyrowave::{PyroWaveChroma, PyroWaveColor, PyroWaveConfig, PyroWaveEncoder, PyroWavePlaneFormat};
 use pixelforge::{
@@ -86,11 +89,12 @@ impl StreamEncoder {
 					.clone()
 					.ok_or_else(|| PixelForgeError::InvalidInput("no frame was encoded yet".to_string()))?;
 				Ok(PendingPacket::Ready(Box::new(EncodedPacket {
-					data,
+					data: data.into(),
 					key_frame: true,
 					recovery_frame: false,
 					gpu_time: None,
 					wall_latency: Duration::ZERO,
+					record_layout: None,
 				})))
 			},
 		}
@@ -125,7 +129,8 @@ impl PendingPacket {
 					recovery_frame: packet.is_recovery_frame,
 					gpu_time: packet.stats.gpu_time_ns.map(Duration::from_nanos),
 					wall_latency: Duration::from_nanos(packet.stats.wall_latency_ns),
-					data: packet.data,
+					data: packet.data.into(),
+					record_layout: None,
 				})
 			},
 			Self::Ready(packet) => Ok(*packet),
@@ -135,13 +140,16 @@ impl PendingPacket {
 
 /// An encoded frame.
 pub(super) struct EncodedPacket {
-	pub data: Vec<u8>,
+	pub data: Bytes,
 	pub key_frame: bool,
 	pub recovery_frame: bool,
 	/// The encode's time on the GPU, where the encoder measures it.
 	pub gpu_time: Option<Duration>,
 	/// From the submit to the encoded frame.
 	pub wall_latency: Duration,
+	/// Where a PyroWave frame's records start, for packing them into a Moonlight client's
+	/// packets. `None` for every other frame.
+	pub record_layout: Option<Arc<crate::session::stream::video::pyrowave_framing::RecordLayout>>,
 }
 
 /// A PyroWave stream's encoder, made for the frames' source and colour as they come.
@@ -229,11 +237,12 @@ impl PyroWaveStream {
 		let wall_latency = started.elapsed();
 		self.last = Some(data.clone());
 		Ok(PendingPacket::Ready(Box::new(EncodedPacket {
-			data,
+			data: data.into(),
 			key_frame: true,
 			recovery_frame: false,
 			gpu_time: None,
 			wall_latency,
+			record_layout: None,
 		})))
 	}
 }

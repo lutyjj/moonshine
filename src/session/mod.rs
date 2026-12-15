@@ -380,6 +380,7 @@ impl LaunchedSession {
 				started_with,
 				controls,
 				browser: None,
+				started_for_browser: false,
 				attachment: Arc::new(AtomicU64::new(0)),
 			},
 			video_start,
@@ -420,6 +421,9 @@ pub(crate) struct ActiveSession {
 	controls: SessionControls,
 	/// The attached browser, if any.
 	browser: Option<browser::Attachment>,
+	/// Whether this session started for a browser (which uses pixelforge's PyroWave
+	/// encoder rather than native PyroWave).
+	started_for_browser: bool,
 	/// Counts attachments; the client of the current one owns the sinks.
 	attachment: Arc<AtomicU64>,
 }
@@ -434,54 +438,122 @@ impl ActiveSession {
 	/// may have started them.
 	pub(crate) fn resume_mismatch(&self, video: &VideoStreamContext, audio: &AudioStreamContext) -> Option<String> {
 		let (running, running_audio) = &self.started_with;
-		let differences = [
-			(running.video_format != video.video_format)
-				.then(|| format!("codec {:?} (asked: {:?})", running.video_format, video.video_format)),
-			(running.dynamic_range != video.dynamic_range).then(|| {
-				format!(
-					"dynamic range {:?} (asked: {:?})",
-					running.dynamic_range, video.dynamic_range
-				)
-			}),
-			(running.chroma_sampling_type != video.chroma_sampling_type).then(|| {
-				format!(
-					"chroma {:?} (asked: {:?})",
-					running.chroma_sampling_type, video.chroma_sampling_type
-				)
-			}),
-			(running.packet_size != video.packet_size)
-				.then(|| format!("packet size {} (asked: {})", running.packet_size, video.packet_size)),
-			(running.encrypt_video != video.encrypt_video).then(|| {
-				format!(
-					"video encryption {} (asked: {})",
-					running.encrypt_video, video.encrypt_video
-				)
-			}),
-			(running_audio.encrypt_audio != audio.encrypt_audio).then(|| {
-				format!(
-					"audio encryption {} (asked: {})",
-					running_audio.encrypt_audio, audio.encrypt_audio
-				)
-			}),
-			(running_audio.audio_config.channels != audio.audio_config.channels
-				|| running_audio.audio_config.high_quality != audio.audio_config.high_quality)
-				.then(|| {
-					format!(
-						"audio {:?} (high quality {}) (asked: {:?}, high quality {})",
-						running_audio.audio_config.channels,
-						running_audio.audio_config.high_quality,
-						audio.audio_config.channels,
-						audio.audio_config.high_quality
-					)
-				}),
-		];
-		let differences: Vec<String> = differences.into_iter().flatten().collect();
-		(!differences.is_empty()).then(|| differences.join(", "))
+		resume_mismatch_reasons(running, running_audio, self.started_for_browser, video, audio)
 	}
 
 	/// Arm a video stream reset (frame counters + forced IDR) for a resuming client.
 	/// It fires once the client's first video PING arrives.
 	pub(crate) fn reset_video_stream(&self) {
 		self.video_handle.request_reset();
+	}
+}
+
+fn resume_mismatch_reasons(
+	running: &VideoStreamContext,
+	running_audio: &AudioStreamContext,
+	started_for_browser: bool,
+	video: &VideoStreamContext,
+	audio: &AudioStreamContext,
+) -> Option<String> {
+	let differences = [
+		(running.video_format != video.video_format)
+			.then(|| format!("codec {:?} (asked: {:?})", running.video_format, video.video_format)),
+		(running.video_format == VideoFormat::PyroWave && started_for_browser)
+			.then(|| "PyroWave started for a browser".to_string()),
+		(running.video_format == VideoFormat::PyroWave && running.full_range != video.full_range).then(|| {
+			format!(
+				"colour range {} (asked: {})",
+				if running.full_range { "full" } else { "limited" },
+				if video.full_range { "full" } else { "limited" }
+			)
+		}),
+		(running.dynamic_range != video.dynamic_range).then(|| {
+			format!(
+				"dynamic range {:?} (asked: {:?})",
+				running.dynamic_range, video.dynamic_range
+			)
+		}),
+		(running.chroma_sampling_type != video.chroma_sampling_type).then(|| {
+			format!(
+				"chroma {:?} (asked: {:?})",
+				running.chroma_sampling_type, video.chroma_sampling_type
+			)
+		}),
+		(running.packet_size != video.packet_size)
+			.then(|| format!("packet size {} (asked: {})", running.packet_size, video.packet_size)),
+		(running.encrypt_video != video.encrypt_video).then(|| {
+			format!(
+				"video encryption {} (asked: {})",
+				running.encrypt_video, video.encrypt_video
+			)
+		}),
+		(running_audio.encrypt_audio != audio.encrypt_audio).then(|| {
+			format!(
+				"audio encryption {} (asked: {})",
+				running_audio.encrypt_audio, audio.encrypt_audio
+			)
+		}),
+		(running_audio.audio_config.channels != audio.audio_config.channels
+			|| running_audio.audio_config.high_quality != audio.audio_config.high_quality)
+			.then(|| {
+				format!(
+					"audio {:?} (high quality {}) (asked: {:?}, high quality {})",
+					running_audio.audio_config.channels,
+					running_audio.audio_config.high_quality,
+					audio.audio_config.channels,
+					audio.audio_config.high_quality
+				)
+			}),
+	];
+	let differences: Vec<String> = differences.into_iter().flatten().collect();
+	(!differences.is_empty()).then(|| differences.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::session::stream::audio::{AudioChannels, AudioConfig};
+	use crate::session::stream::video::{VideoChromaSampling, VideoDynamicRange};
+
+	fn pyrowave_contexts(full_range: bool) -> (VideoStreamContext, AudioStreamContext) {
+		let video = VideoStreamContext {
+			width: 1920,
+			height: 1080,
+			fps: 60,
+			packet_size: 1392,
+			bitrate: 100_000_000,
+			minimum_fec_packets: 2,
+			qos: false,
+			video_format: VideoFormat::PyroWave,
+			dynamic_range: VideoDynamicRange::Sdr,
+			chroma_sampling_type: VideoChromaSampling::Yuv420,
+			max_reference_frames: 0,
+			full_range,
+			encrypt_video: false,
+		};
+		let audio = AudioStreamContext {
+			packet_duration_ms: 10,
+			qos: false,
+			audio_config: AudioConfig::from_channels(AudioChannels::Stereo, 0x3, true),
+			encrypt_audio: true,
+		};
+		(video, audio)
+	}
+
+	#[test]
+	fn pyrowave_resume_rejects_browser_encoder_and_range_mismatch() {
+		let (running_v, running_a) = pyrowave_contexts(true);
+		let (same_v, same_a) = pyrowave_contexts(true);
+		assert_eq!(
+			resume_mismatch_reasons(&running_v, &running_a, false, &same_v, &same_a),
+			None
+		);
+
+		let browser_err = resume_mismatch_reasons(&running_v, &running_a, true, &same_v, &same_a);
+		assert!(browser_err.as_deref().is_some_and(|s| s.contains("browser")));
+
+		let (limited_v, limited_a) = pyrowave_contexts(false);
+		let range_err = resume_mismatch_reasons(&running_v, &running_a, false, &limited_v, &limited_a);
+		assert!(range_err.as_deref().is_some_and(|s| s.contains("colour range")));
 	}
 }
