@@ -1,12 +1,16 @@
 //! Video encoding and streaming pipeline.
 //!
-//! This module handles video encoding with pixelforge
+//! This module handles video encoding with pixelforge or PyroWave
 //! and packetization for network transmission.
 
 mod dmabuf;
 mod encoder;
 mod fence;
 mod hdr_sei;
+mod pyrowave;
+
+use pyrowave::PyroWaveEncoder;
+pub(crate) use pyrowave::probe as probe_pyrowave;
 
 use std::os::fd::{AsFd, AsRawFd};
 use std::sync::Arc;
@@ -34,7 +38,7 @@ use crate::session::stream::video::{
 
 pub(crate) use dmabuf::KcmpProbe;
 use dmabuf::{DmaBufImporter, DmaBufPlane};
-use encoder::{PendingPacket, PyroWaveStream, StreamEncoder};
+use encoder::{EncodedPacket, PendingPacket, PyroWaveStream, StreamEncoder};
 
 use pixelforge::pyrowave::PyroWaveChroma;
 use pixelforge::{
@@ -281,6 +285,24 @@ struct FrameContext {
 	content: Option<FrameColorSpace>,
 }
 
+impl FrameContext {
+	/// Context for a frame submitted without a fresh capture.
+	fn immediate(now: std::time::Instant) -> Self {
+		Self {
+			created_at: now,
+			channel_wait: std::time::Duration::ZERO,
+			import: std::time::Duration::ZERO,
+			convert: std::time::Duration::ZERO,
+			submit: std::time::Duration::ZERO,
+			submitted_at: now,
+			inject_hdr: false,
+			hdr_metadata: None,
+			sequence: None,
+			content: None,
+		}
+	}
+}
+
 /// Message from the encoding thread to the packet consumer thread, in
 /// submission order.
 enum ConsumerMessage {
@@ -439,7 +461,7 @@ async fn run_packet_consumer(
 			// (e.g. scRGB swapchains carry no mastering metadata), staying
 			// consistent with the control-stream HDR metadata.
 			let m = frame_context.hdr_metadata.unwrap_or_else(HdrMetadata::fallback);
-			packet.data = hdr_sei::inject_hdr_metadata(&packet.data, &m, ctx.video_format);
+			packet.data = hdr_sei::inject_hdr_metadata(&packet.data, &m, ctx.video_format).into();
 		}
 
 		// GPU hardware time and submit-to-bitstream-ready wall time come from
@@ -477,7 +499,7 @@ async fn run_packet_consumer(
 		let to_browser = matches!(*sink.borrow(), VideoSink::Browser(_));
 		let payload = if to_browser {
 			BatchPayload::Encoded(EncodedFrame {
-				data: std::mem::take(&mut packet.data),
+				data: Vec::from(std::mem::take(&mut packet.data)),
 				key_frame: is_key_frame,
 				recovery: packet.recovery_frame,
 				frame_number,
@@ -487,6 +509,7 @@ async fn run_packet_consumer(
 			match packetizer.packetize(
 				&packet.data,
 				frame_type,
+				packet.record_layout.as_deref(),
 				ctx.packet_size,
 				ctx.minimum_fec_packets,
 				config.fec_percentage,
@@ -699,37 +722,63 @@ impl VideoPipelineInner {
 			return;
 		}
 
-		// Create the encoder.
-		let (context, encoder) = match self.create_encoder() {
-			Ok(result) => result,
-			Err(e) => {
-				tracing::error!("Failed to create video encoder: {e}");
-				return;
-			},
-		};
-
 		// Stats readers learn the stream's parameters before its first frame, and that it ended
 		// once its last frame is sent, however the loop exits. The session doesn't finish stopping
 		// until this thread is done, so the next stream starts after this one has stopped.
-		stats_tx.started(StreamInfo::from(&self.context));
-		let _stopped = StreamStoppedOnDrop(stats_tx.clone());
+		let started = || {
+			stats_tx.started(StreamInfo::from(&self.context));
+			StreamStoppedOnDrop(stats_tx.clone())
+		};
 
-		// Start the capture and encoding loop.
-		if let Err(e) = self.run_encoding_loop(
-			runtime,
-			frames,
-			context,
-			encoder,
-			packet_tx,
-			idr_tx,
-			idr_frame_request_rx,
-			invalidate_request_rx,
-			reset_request_rx,
-			stop_session_manager,
-			hdr_metadata_tx,
-			stats_tx,
-			sink,
-		) {
+		// Create the encoder, then start the capture and encoding loop. A Moonlight client gets
+		// PyroWave from native PyroWave; a browser, which only joins a stream it started, gets
+		// pixelforge's (see `encoder`).
+		let for_moonlight = matches!(*sink.borrow(), VideoSink::GameStream);
+		let result = if self.context.video_format == VideoFormat::PyroWave && for_moonlight {
+			match PyroWaveEncoder::new(&self.context) {
+				Ok(encoder) => {
+					let _stopped = started();
+					self.run_pyrowave_loop(
+						runtime,
+						frames,
+						encoder,
+						packet_tx,
+						idr_tx,
+						idr_frame_request_rx,
+						invalidate_request_rx,
+						reset_request_rx,
+						stop_session_manager,
+						hdr_metadata_tx,
+						stats_tx,
+						sink,
+					)
+				},
+				Err(e) => Err(format!("Failed to create PyroWave encoder: {e}")),
+			}
+		} else {
+			match self.create_encoder() {
+				Ok((context, encoder)) => {
+					let _stopped = started();
+					self.run_encoding_loop(
+						runtime,
+						frames,
+						context,
+						encoder,
+						packet_tx,
+						idr_tx,
+						idr_frame_request_rx,
+						invalidate_request_rx,
+						reset_request_rx,
+						stop_session_manager,
+						hdr_metadata_tx,
+						stats_tx,
+						sink,
+					)
+				},
+				Err(e) => Err(format!("Failed to create video encoder: {e}")),
+			}
+		};
+		if let Err(e) = result {
 			tracing::error!("Video encoding loop failed: {e}");
 		}
 
@@ -869,49 +918,7 @@ impl VideoPipelineInner {
 			return Err("The compositor was not launched".to_string());
 		};
 
-		let mut packetizer = Packetizer::new(ctx.encrypt_video, self.keys_rx.clone());
-		packetizer.warm_up(self.config.fec_percentage, ctx.minimum_fec_packets);
-
-		// The encoder is asynchronous: each `submit()` returns a future that
-		// resolves with that frame's packet once the GPU finishes. We hand each
-		// future, together with its per-frame context, to a dedicated consumer
-		// thread (in submission order via `frame_ctx_tx`) which awaits it and
-		// packetizes/sends — so packets go out as soon as the GPU finishes,
-		// independent of this loop's cadence.
-		//
-		// `in_flight` counts frames submitted but not yet taken by the network
-		// sender. The encoding thread reads it to decide when to drop new captures
-		// (see `MAX_FRAMES_IN_FLIGHT`); a frame's slot is released when the sender
-		// takes its batch, or when the consumer drops it. The channel
-		// is sized just above that gate so it never actually blocks the producer —
-		// admission is governed by the drop gate, not by the channel filling.
-		let in_flight = Arc::new(AtomicUsize::new(0));
-		let (frame_ctx_tx, frame_ctx_rx) = mpsc::channel::<ConsumerMessage>(MAX_FRAMES_IN_FLIGHT + 2);
-		// Lets the drop warning tell a backed-up send queue (network) from frames
-		// still encoding (GPU). Weak, so it doesn't keep the channel open.
-		let send_queue = packet_tx.downgrade();
-		let consumer = {
-			let ctx = self.context.clone();
-			let config = self.config.clone();
-			let in_flight = in_flight.clone();
-			// The packetize/send half is pure async work (await the encode future,
-			// packetize, send) with no blocking GPU calls, so it runs as a task on
-			// moonshine's main runtime — a green thread multiplexed with the rest of
-			// the session — rather than its own OS thread. Only this capture/encode
-			// loop needs a real thread, as it blocks on the frame channel and the
-			// Vulkan submit path.
-			runtime.spawn(run_packet_consumer(
-				frame_ctx_rx,
-				packet_tx,
-				stats_tx,
-				in_flight,
-				idr_tx.clone(),
-				packetizer,
-				ctx,
-				config,
-				sink,
-			))
-		};
+		let consumer = self.spawn_packet_consumer(&runtime, packet_tx, stats_tx, idr_tx.clone(), sink);
 
 		// Rate-limits the drop-to-catch-up warning.
 		let mut last_drop_warn: Option<std::time::Instant> = None;
@@ -977,7 +984,9 @@ impl VideoPipelineInner {
 			if let Some(epoch) = pending_reset {
 				tracing::info!("Resetting video frame counter for resumed client and forcing IDR.");
 				// Counters live on the consumer task; reset them in order.
-				let _ = frame_ctx_tx.blocking_send(ConsumerMessage::ResetCounters(epoch));
+				let _ = consumer
+					.frame_ctx_tx
+					.blocking_send(ConsumerMessage::ResetCounters(epoch));
 				// The next submitted frame becomes the consumer's frame 1 of the
 				// new epoch; anchor the invalidation index mapping to it.
 				frame_number_base = submitted_count;
@@ -1069,10 +1078,12 @@ impl VideoPipelineInner {
 								};
 								// Count this frame in flight; released when the network sender takes
 								// it or the consumer drops it.
-								in_flight.fetch_add(1, Ordering::Relaxed);
+								consumer.in_flight.fetch_add(1, Ordering::Relaxed);
 								submitted_count += 1;
 								pending_recovery = false;
-								let _ = frame_ctx_tx.blocking_send(ConsumerMessage::Frame(frame_context, future));
+								let _ = consumer
+									.frame_ctx_tx
+									.blocking_send(ConsumerMessage::Frame(frame_context, future));
 							},
 							Err(PixelForgeError::DeviceLost) => {
 								return Err("Failed to re-encode frame for IDR request: the GPU was lost".to_string());
@@ -1107,25 +1118,8 @@ impl VideoPipelineInner {
 				// keeps the encoded P-frame chain valid (a skipped frame never enters
 				// the encoder's reference state). The IDR re-encode path is never
 				// gated — the client needs that keyframe.
-				if in_flight.load(Ordering::Relaxed) >= MAX_FRAMES_IN_FLIGHT {
-					if last_drop_warn.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1)) {
-						// Batches waiting for the sender hold slots only until it takes them,
-						// so any queued batch means the socket isn't draining.
-						let queued = send_queue.upgrade().map_or(0, |tx| tx.max_capacity() - tx.capacity());
-						if queued > 0 {
-							tracing::warn!(
-								queued,
-								"Video send backpressure: the network isn't keeping up; dropping \
-								 captured frames before encode to stay realtime."
-							);
-						} else {
-							tracing::warn!(
-								"Video encode backpressure: the encoder isn't keeping up; dropping \
-								 captured frames before encode to stay realtime."
-							);
-						}
-						last_drop_warn = Some(std::time::Instant::now());
-					}
+				if consumer.in_flight.load(Ordering::Relaxed) >= MAX_FRAMES_IN_FLIGHT {
+					warn_dropping_captures(&consumer.send_queue, &mut last_drop_warn);
 					continue;
 				}
 
@@ -1241,22 +1235,7 @@ impl VideoPipelineInner {
 						enabled: hdr_enabled,
 						metadata: frame_hdr_metadata,
 					};
-					if new_state != last_hdr_state {
-						if new_state.enabled {
-							match new_state.metadata {
-								Some(m) => tracing::info!(
-									"Content switched to HDR (BT.2020/PQ): maxCLL {} nits, maxFALL {} nits",
-									m.max_cll,
-									m.max_fall
-								),
-								None => tracing::info!("Content switched to HDR (BT.2020/PQ)"),
-							}
-						} else {
-							tracing::info!("Content switched to SDR (BT.709)");
-						}
-						last_hdr_state = new_state.clone();
-						let _ = hdr_metadata_tx.send(new_state);
-					}
+					forward_hdr_state(&mut last_hdr_state, new_state, &hdr_metadata_tx);
 				}
 
 				// The colour conversion runs on the GPU as part of the submit below;
@@ -1290,10 +1269,11 @@ impl VideoPipelineInner {
 						};
 						// Count this frame in flight; released when the network sender takes
 						// it or the consumer drops it.
-						in_flight.fetch_add(1, Ordering::Relaxed);
+						consumer.in_flight.fetch_add(1, Ordering::Relaxed);
 						submitted_count += 1;
 						pending_recovery = false;
-						let consumer_gone = frame_ctx_tx
+						let consumer_gone = consumer
+							.frame_ctx_tx
 							.blocking_send(ConsumerMessage::Frame(frame_context, future))
 							.is_err();
 
@@ -1331,23 +1311,143 @@ impl VideoPipelineInner {
 		if let Err(e) = encoder.flush() {
 			tracing::warn!("Failed to flush encoder: {e}");
 		}
-		drop(frame_ctx_tx);
-		// Wait for the consumer task to drain and send the remaining packets. This
-		// runs on a plain OS thread outside the runtime, so block on the task handle.
-		if let Err(e) = runtime.block_on(consumer) {
-			tracing::warn!("Packet consumer task panicked: {e:?}");
-		}
+		consumer.finish(&runtime);
 
 		Ok(())
 	}
 }
 
+struct PacketConsumer {
+	/// Submitted frames, in order. Dropping it ends the consumer after the last frame.
+	frame_ctx_tx: mpsc::Sender<ConsumerMessage>,
+	/// Frames submitted but not yet taken by the network sender.
+	in_flight: Arc<AtomicUsize>,
+	/// Lets the drop warning tell a backed-up send queue (network) from frames
+	/// still encoding (GPU). Weak, so it doesn't keep the channel open.
+	send_queue: mpsc::WeakSender<PacketBatch>,
+	task: tokio::task::JoinHandle<()>,
+}
+
+impl PacketConsumer {
+	/// Close the submission channel and wait for the consumer task to drain
+	/// every queued frame before returning.
+	fn finish(self, runtime: &tokio::runtime::Handle) {
+		drop(self.frame_ctx_tx);
+		if let Err(e) = runtime.block_on(self.task) {
+			tracing::warn!("Packet consumer task panicked: {e:?}");
+		}
+	}
+}
+
+impl VideoPipelineInner {
+	/// Spawn the packet consumer for this stream on the main runtime.
+	///
+	/// Each encoding loop hands its frames, together with their per-frame
+	/// context, to this consumer in submission order; the consumer awaits the
+	/// encoded output, packetizes and sends it, so packets go out as soon as the
+	/// GPU finishes, independent of the loop's cadence.
+	///
+	/// `in_flight` counts frames submitted but not yet taken by the network
+	/// sender. The encoding thread reads it to decide when to drop new captures
+	/// (see `MAX_FRAMES_IN_FLIGHT`); a frame's slot is released when the sender
+	/// takes its batch, or when the consumer drops it. The channel
+	/// is sized just above that gate so it never actually blocks the producer —
+	/// admission is governed by the drop gate, not by the channel filling.
+	fn spawn_packet_consumer(
+		&self,
+		runtime: &tokio::runtime::Handle,
+		packet_tx: mpsc::Sender<PacketBatch>,
+		stats_tx: StatsSender,
+		idr_tx: broadcast::Sender<()>,
+		sink: watch::Receiver<VideoSink>,
+	) -> PacketConsumer {
+		let ctx = &self.context;
+		let mut packetizer = Packetizer::new(ctx.encrypt_video, self.keys_rx.clone());
+		packetizer.warm_up(self.config.fec_percentage, ctx.minimum_fec_packets);
+
+		let in_flight = Arc::new(AtomicUsize::new(0));
+		let (frame_ctx_tx, frame_ctx_rx) = mpsc::channel::<ConsumerMessage>(MAX_FRAMES_IN_FLIGHT + 2);
+		let send_queue = packet_tx.downgrade();
+		// The packetize/send half is pure async work (await the encode future,
+		// packetize, send) with no blocking GPU calls, so it runs as a task on
+		// moonshine's main runtime — a green thread multiplexed with the rest of
+		// the session — rather than its own OS thread. Only the capture/encode
+		// loop needs a real thread, as it blocks on the frame channel and the
+		// Vulkan submit path.
+		let task = runtime.spawn(run_packet_consumer(
+			frame_ctx_rx,
+			packet_tx,
+			stats_tx,
+			in_flight.clone(),
+			idr_tx,
+			packetizer,
+			ctx.clone(),
+			self.config.clone(),
+			sink,
+		));
+
+		PacketConsumer {
+			frame_ctx_tx,
+			in_flight,
+			send_queue,
+			task,
+		}
+	}
+}
+
+/// Warn, at most once a second, that captures are being dropped before encode
+/// because every in-flight slot is taken.
+fn warn_dropping_captures(send_queue: &mpsc::WeakSender<PacketBatch>, last_warn: &mut Option<std::time::Instant>) {
+	if last_warn.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1)) {
+		return;
+	}
+	// Batches waiting for the sender hold slots only until it takes them,
+	// so any queued batch means the socket isn't draining.
+	let queued = send_queue.upgrade().map_or(0, |tx| tx.max_capacity() - tx.capacity());
+	if queued > 0 {
+		tracing::warn!(
+			queued,
+			"Video send backpressure: the network isn't keeping up; dropping \
+			 captured frames before encode to stay realtime."
+		);
+	} else {
+		tracing::warn!(
+			"Video encode backpressure: the encoder isn't keeping up; dropping \
+			 captured frames before encode to stay realtime."
+		);
+	}
+	*last_warn = Some(std::time::Instant::now());
+}
+
+fn forward_hdr_state(last: &mut HdrModeState, new: HdrModeState, tx: &watch::Sender<HdrModeState>) {
+	if new == *last {
+		return;
+	}
+	if new.enabled {
+		match new.metadata {
+			Some(m) => tracing::info!(
+				"Content switched to HDR (BT.2020/PQ): maxCLL {} nits, maxFALL {} nits",
+				m.max_cll,
+				m.max_fall
+			),
+			None => tracing::info!("Content switched to HDR (BT.2020/PQ)"),
+		}
+	} else {
+		tracing::info!("Content switched to SDR (BT.709)");
+	}
+	*last = new.clone();
+	let _ = tx.send(new);
+}
+
 #[cfg(test)]
 mod tests {
-	use super::covered_by;
-	use super::drm_fourcc_to_input;
+	use super::*;
+	use crate::session::SessionKeyData;
+	use crate::session::stream::video::StreamEvent;
 	use ash::vk;
+	use bytes::Bytes;
 	use pixelforge::RgbFormat;
+	use std::time::{Duration, Instant};
 
 	// DRM fourccs — kept in the test module to document the byte ordering
 	// explicitly and guard against accidental typos in the production match.
@@ -1412,5 +1512,202 @@ mod tests {
 		let (fmt, vk) = drm_fourcc_to_input(0xDEADBEEF);
 		assert_eq!(fmt, RgbFormat::BGRx);
 		assert_eq!(vk, vk::Format::B8G8R8A8_UNORM);
+	}
+
+	fn ready_frame(captured_at: Instant) -> ConsumerMessage {
+		ConsumerMessage::Frame(
+			FrameContext::immediate(captured_at),
+			PendingPacket::Ready(Box::new(EncodedPacket {
+				data: Bytes::from_static(&[0x42; 100]),
+				key_frame: true,
+				recovery_frame: false,
+				gpu_time: None,
+				wall_latency: Duration::ZERO,
+				record_layout: None,
+			})),
+		)
+	}
+
+	fn start_consumer(
+		frames: mpsc::Receiver<ConsumerMessage>,
+		packets: mpsc::Sender<PacketBatch>,
+		stats: StatsSender,
+		in_flight: Arc<AtomicUsize>,
+	) -> tokio::task::JoinHandle<()> {
+		let (_, keys) = watch::channel(SessionKeyData {
+			remote_input_key: Vec::new(),
+			remote_input_key_id: 0,
+		});
+		let (idr, _) = broadcast::channel(1);
+		tokio::spawn(run_packet_consumer(
+			frames,
+			packets,
+			stats,
+			in_flight,
+			idr,
+			Packetizer::new(false, keys),
+			VideoStreamContext {
+				fps: 60,
+				packet_size: 80,
+				..Default::default()
+			},
+			VideoStreamConfig {
+				fec_percentage: 0,
+				..Default::default()
+			},
+			watch::channel(VideoSink::GameStream).1,
+		))
+	}
+
+	#[tokio::test]
+	async fn ready_frames_share_ordered_transport_stats_and_admission() {
+		let (frames, input) = mpsc::channel(4);
+		let (output, mut packets) = mpsc::channel(4);
+		let stats = StatsSender::new(4);
+		let mut reports = stats.subscribe();
+		let in_flight = Arc::new(AtomicUsize::new(3));
+		let consumer = start_consumer(input, output, stats, in_flight.clone());
+		let start = Instant::now();
+		let step = Duration::from_millis(10);
+		frames.send(ready_frame(start)).await.unwrap();
+		frames.send(ready_frame(start + step)).await.unwrap();
+		frames.send(ConsumerMessage::ResetCounters(1)).await.unwrap();
+		frames.send(ready_frame(start + 2 * step)).await.unwrap();
+		drop(frames);
+		tokio::time::timeout(Duration::from_secs(2), consumer)
+			.await
+			.unwrap()
+			.unwrap();
+		// Queued batches keep their slots until the sender takes them.
+		assert_eq!(in_flight.load(Ordering::Relaxed), 3);
+		for (epoch, frame_number, timestamp, sequence) in [(0, 1, 0, 0), (0, 2, 900, 2), (1, 1, 1800, 0)] {
+			let (batch_epoch, BatchPayload::Shards(batch)) = packets.recv().await.unwrap().into_parts() else {
+				panic!("expected shards");
+			};
+			assert_eq!(batch_epoch, epoch);
+			let first = &batch.as_bytes()[..batch.shard_size()];
+			assert_eq!(u16::from_be_bytes(first[2..4].try_into().unwrap()), sequence);
+			assert_eq!(u32::from_be_bytes(first[4..8].try_into().unwrap()), timestamp);
+			assert_eq!(u32::from_le_bytes(first[20..24].try_into().unwrap()), frame_number);
+			let StreamEvent::Frame(report) = reports.recv().await.unwrap() else {
+				panic!("expected a frame event");
+			};
+			assert_eq!(report.frame_number, frame_number);
+			assert_eq!(report.encoded_bytes, 100);
+			assert!(report.is_key_frame);
+		}
+		assert_eq!(in_flight.load(Ordering::Relaxed), 0);
+		assert!(packets.recv().await.is_none());
+	}
+
+	#[tokio::test]
+	async fn closed_packet_output_releases_the_ready_frame() {
+		let (frames, input) = mpsc::channel(1);
+		let (output, packets) = mpsc::channel(1);
+		let in_flight = Arc::new(AtomicUsize::new(1));
+		drop(packets);
+		let consumer = start_consumer(input, output, StatsSender::new(1), in_flight.clone());
+		frames.send(ready_frame(Instant::now())).await.unwrap();
+		tokio::time::timeout(Duration::from_secs(2), consumer)
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(in_flight.load(Ordering::Relaxed), 0);
+		assert!(frames.is_closed());
+	}
+
+	#[tokio::test]
+	async fn consumer_finish_drains_frames_before_stream_stopped() {
+		let (frames, input) = mpsc::channel(4);
+		let (output, mut packets) = mpsc::channel(4);
+		let stats = StatsSender::new(8);
+		let mut reports = stats.subscribe();
+		let in_flight = Arc::new(AtomicUsize::new(2));
+		let consumer = PacketConsumer {
+			frame_ctx_tx: frames,
+			in_flight: in_flight.clone(),
+			send_queue: output.downgrade(),
+			task: start_consumer(input, output, stats.clone(), in_flight.clone()),
+		};
+		let handle = tokio::runtime::Handle::current();
+		let stopped = StreamStoppedOnDrop(stats.clone());
+		consumer.frame_ctx_tx.send(ready_frame(Instant::now())).await.unwrap();
+		consumer.frame_ctx_tx.send(ready_frame(Instant::now())).await.unwrap();
+		// Drain and join the consumer on a blocking thread (mirroring the encode thread),
+		// then drop StreamStoppedOnDrop: every Frame event must precede Stopped.
+		tokio::task::spawn_blocking(move || {
+			consumer.finish(&handle);
+			drop(stopped);
+		})
+		.await
+		.unwrap();
+		assert!(matches!(reports.recv().await.unwrap(), StreamEvent::Frame(_)));
+		assert!(matches!(reports.recv().await.unwrap(), StreamEvent::Frame(_)));
+		assert!(matches!(reports.recv().await.unwrap(), StreamEvent::Stopped));
+		// Drain packets so in_flight drops to zero.
+		while packets.recv().await.is_some() {}
+		assert_eq!(in_flight.load(Ordering::Relaxed), 0);
+	}
+
+	#[tokio::test]
+	async fn ready_frame_with_record_layout_adds_critical_fec() {
+		let (frames, input) = mpsc::channel(2);
+		let (output, mut packets) = mpsc::channel(2);
+		let (_, keys) = watch::channel(SessionKeyData {
+			remote_input_key: Vec::new(),
+			remote_input_key_id: 0,
+		});
+		let (idr, _) = broadcast::channel(1);
+		let in_flight = Arc::new(AtomicUsize::new(1));
+		let consumer = tokio::spawn(run_packet_consumer(
+			input,
+			output,
+			StatsSender::new(2),
+			in_flight.clone(),
+			idr,
+			Packetizer::new(false, keys),
+			VideoStreamContext {
+				fps: 60,
+				packet_size: 80,
+				minimum_fec_packets: 2,
+				..Default::default()
+			},
+			VideoStreamConfig {
+				fec_percentage: 20,
+				..Default::default()
+			},
+			watch::channel(VideoSink::GameStream).1,
+		));
+		// Payload size is 80 - 16 = 64 bytes; first payload holds 56 bytes after the 8-byte frame header.
+		let layout = super::super::pyrowave_framing::RecordLayout {
+			critical_packets: 2,
+			record_starts: vec![true, true, true],
+		};
+		frames
+			.send(ConsumerMessage::Frame(
+				FrameContext::immediate(Instant::now()),
+				PendingPacket::Ready(Box::new(EncodedPacket {
+					data: Bytes::from(vec![0xAB; 56 + 64 + 64]),
+					key_frame: true,
+					recovery_frame: false,
+					gpu_time: None,
+					wall_latency: Duration::ZERO,
+					record_layout: Some(Arc::new(layout)),
+				})),
+			))
+			.await
+			.unwrap();
+		drop(frames);
+		consumer.await.unwrap();
+		let (_, BatchPayload::Shards(batch)) = packets.recv().await.unwrap().into_parts() else {
+			panic!("expected shards");
+		};
+		// Block 0: 2 critical data shards + 2 minimum parity shards; Block 1: 1 unprotected detail shard.
+		assert_eq!(batch.shard_count(), 5);
+		let first = &batch.as_bytes()[..batch.shard_size()];
+		// Short frame header bytes 6..8 carry critical_packets = 2.
+		assert_eq!(u16::from_le_bytes(first[38..40].try_into().unwrap()), 2);
+		// NV extraFlags (offset 16 + 9 = 25) carries 0x80 record-start bit on data shard 0.
+		assert_eq!(first[25] & 0x80, 0x80);
 	}
 }

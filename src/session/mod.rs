@@ -426,6 +426,9 @@ enum PendingResume {
 struct ResumeState {
 	video: VideoStreamContext,
 	audio: AudioStreamContext,
+	/// Whether the streams started for a browser, whose PyroWave comes from pixelforge's
+	/// encoder rather than native PyroWave, which a Moonlight client decodes.
+	started_for_browser: bool,
 	pending: PendingResume,
 }
 
@@ -434,6 +437,7 @@ impl ResumeState {
 		Self {
 			video,
 			audio,
+			started_for_browser: false,
 			pending: PendingResume::None,
 		}
 	}
@@ -479,6 +483,15 @@ impl ResumeState {
 		let differences = [
 			(running.video_format != video.video_format)
 				.then(|| format!("codec {:?} (asked: {:?})", running.video_format, video.video_format)),
+			(running.video_format == VideoFormat::PyroWave && self.started_for_browser)
+				.then(|| "PyroWave started for a browser".to_string()),
+			(running.video_format == VideoFormat::PyroWave && running.full_range != video.full_range).then(|| {
+				format!(
+					"colour range {} (asked: {})",
+					if running.full_range { "full" } else { "limited" },
+					if video.full_range { "full" } else { "limited" }
+				)
+			}),
 			(running.dynamic_range != video.dynamic_range).then(|| {
 				format!(
 					"dynamic range {:?} (asked: {:?})",
@@ -699,5 +712,25 @@ mod tests {
 		resume.clear();
 		assert!(resume.take_announced().is_none());
 		Ok(())
+	}
+
+	#[test]
+	fn pyrowave_resume_rejects_browser_encoder_and_range_mismatch() {
+		let pyrowave = |full_range: bool| {
+			let (mut video, audio) = stream_contexts(VideoFormat::PyroWave);
+			video.full_range = full_range;
+			(video, audio)
+		};
+		let (running_v, running_a) = pyrowave(true);
+		let mut resume = ResumeState::new(running_v.clone(), running_a.clone());
+		assert_eq!(resume.mismatch(&running_v, &running_a), None);
+
+		let (limited_v, limited_a) = pyrowave(false);
+		let range = resume.mismatch(&limited_v, &limited_a);
+		assert!(range.as_deref().is_some_and(|s| s.contains("colour range")));
+
+		resume.started_for_browser = true;
+		let browser = resume.mismatch(&running_v, &running_a);
+		assert!(browser.as_deref().is_some_and(|s| s.contains("browser")));
 	}
 }

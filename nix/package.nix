@@ -109,13 +109,17 @@ rustPlatform.buildRustPackage {
   pname = "moonshine";
   inherit version src;
 
-  # No vendor hash to maintain: crates.io checksums come straight from
-  # Cargo.lock, and git dependencies are fetched at eval time by the rev the
-  # lockfile pins (allowBuiltinFetchGit), so the lockfile the maintainers
-  # already keep up to date is the single source of truth.
+  # crates.io checksums come straight from Cargo.lock, and git dependencies
+  # are fetched at eval time by the rev the lockfile pins
+  # (allowBuiltinFetchGit), so the lockfile is the source of truth. The one
+  # exception is pyrowave-rs: Granite, one of its submodules, pins revisions
+  # of its own submodules that no branch reaches, which the builtin fetch
+  # cannot fetch. fetchgit fetches it by revision with this hash; bump the
+  # hash with the pyrowave-rs pin.
   cargoLock = {
     lockFile = ../Cargo.lock;
     allowBuiltinFetchGit = true;
+    outputHashes."pyrowave-0.1.0" = "sha256-iDkoYheb1Ti0KQ8Ra2W8oYJV9tOfKHruXBxCB+JU9DQ=";
   };
 
   # A bare `cargo build` only builds the root package.
@@ -123,8 +127,9 @@ rustPlatform.buildRustPackage {
 
   nativeBuildInputs = [
     addDriverRunpath # see postFixup
-    cmake # opus and aws-lc build their C code via cmake
+    cmake # opus, aws-lc and pyrowave-sys build their C and C++ code via cmake
     pkg-config
+    rustPlatform.bindgenHook # pyrowave-sys generates its bindings at build time
   ];
   # cmake above is only for vendored crates' build scripts; the workspace
   # itself is plain cargo, so don't let cmake's setup hook take over

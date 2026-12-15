@@ -9,7 +9,7 @@ Your keyboard, mouse, and controller inputs are sent back to the host so you can
 
 - **Isolated streaming sessions**: Each stream runs in its own compositor, completely separate from your desktop environment. Your host PC can still be used for other things while you stream.
 - **No monitor required**: Works on headless servers — no HDMI dummy plug needed.
-- **Hardware video encoding**: H.264, HEVC and AV1 on the GPU, and PyroWave for the browser stream.
+- **Hardware video encoding**: H.264, HEVC and AV1 on the GPU, and PyroWave for the browser stream and for Moonlight clients that speak its record framing, such as [Nonary's fork](https://github.com/Nonary/moonlight-qt). PyroWave needs a wired link with room for its bitrate, hundreds of megabits a second or more. SDR PyroWave to Moonlight is always BT.709, whatever matrix the client asks for, and its frames carry no colour tag, so the client must decode SDR as BT.709.
 - **HDR**: HDR10 (10 bits, PQ) for games that support HDR.
 - **Full input support**: Mouse, keyboard, touchscreen, pen/stylus, and gamepad (including motion, touchpad, and haptics).
 - **Audio streaming**: Stereo and surround sound (5.1/7.1) with low-latency Opus encoding.
@@ -33,7 +33,7 @@ Your keyboard, mouse, and controller inputs are sent back to the host so you can
 
 1. **Linux only**, x86_64, with glibc 2.39 or newer (for example Ubuntu 24.04+, Debian 13+, Fedora 40+).
 1. **bubblewrap and unprivileged user namespaces**, for the [sandbox](#sandbox) that every application runs in. The packages install bubblewrap; `moonshine healthcheck` checks both.
-1. **A GPU with Vulkan video encoding**. NVIDIA RTX, AMD RDNA2+, or Intel Arc.
+1. **A GPU with Vulkan video encoding**. NVIDIA RTX, AMD RDNA2+, or Intel Arc. PyroWave to Moonlight only needs Vulkan compute.
 1. **Moonlight v6.0.0 or higher**. Compatibility with older versions or unofficial ports is not guaranteed.
 
 ## Quick start
@@ -168,7 +168,7 @@ It works in Chrome, Edge and Firefox.
 
 The advanced options set the resolution, frame rate, bitrate, HDR, video codec, audio channels and the captured mouse (raw for games, or accelerated for desktop work). By default, the stream uses the size of the screen, 60 fps and the bitrate that Moonlight would use. HDR, the codec and the audio are automatic: the stream uses what both this computer and the browser support.
 Turn on **Remember these options for this application** to use other options for one application, for example a lower resolution for a demanding game.
-**PyroWave** is a codec for the browser stream only: a wavelet codec that the GPU encodes and the browser decodes with WebGPU, for the least delay. It needs 5 to 10 times the bitrate of the other codecs (about 125 Mb/s at 1080p60), so use it on a wired network. Select it in the advanced options, with full chroma (4:4:4) if you want sharp text.
+**PyroWave** is a wavelet codec that the GPU encodes and the browser decodes with WebGPU, for the least delay. It needs 5 to 10 times the bitrate of the other codecs (about 125 Mb/s at 1080p60), so use it on a wired network. Select it in the advanced options, with full chroma (4:4:4) if you want sharp text.
 Only Chrome and Edge show HDR in HDR.
 **Show statistics** shows the frame rate, bitrate, decode time, round trip and loss on top of the stream; Ctrl+Alt+Shift+S shows or hides them during the stream.
 

@@ -152,6 +152,7 @@ impl ActiveSession {
 			stop,
 		));
 		self.browser = Some(Attachment { detach, connected });
+		self.resume.started_for_browser = true;
 
 		tracing::info!("A browser attached to the session.");
 		Ok(BrowserStream {
