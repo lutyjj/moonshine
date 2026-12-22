@@ -109,6 +109,37 @@ pub struct VideoStreamConfig {
 	/// How the encoder holds the stream to its bitrate.
 	#[serde(default)]
 	pub rate_control: RateControlMode,
+
+	/// The engine that encodes H.265 and AV1.
+	#[serde(default)]
+	pub encoder: EncoderEngine,
+}
+
+/// The engine that encodes a video codec's stream. PyroWave and H.264 always
+/// encode with Vulkan.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EncoderEngine {
+	/// NVENC where it can encode the stream (an NVIDIA GPU with its driver's
+	/// CUDA and NVENC libraries, H.265 or AV1 at 4:2:0), Vulkan Video
+	/// elsewhere. NVENC splits each frame across the GPU's encoders where it
+	/// has more than one, which Vulkan Video cannot.
+	#[default]
+	Auto,
+	/// Vulkan Video.
+	Vulkan,
+	/// NVENC; the session fails where it cannot encode the stream.
+	Nvenc,
+}
+
+impl From<EncoderEngine> for pixelforge::EncoderBackend {
+	fn from(engine: EncoderEngine) -> Self {
+		match engine {
+			EncoderEngine::Auto => Self::Auto,
+			EncoderEngine::Vulkan => Self::Vulkan,
+			EncoderEngine::Nvenc => Self::Nvenc,
+		}
+	}
 }
 
 /// How the encoder holds the stream to its bitrate. Either way, no frame goes
@@ -171,6 +202,7 @@ impl Default for VideoStreamConfig {
 			max_packet_size: 0,
 			send_buffer_size: 0,
 			rate_control: RateControlMode::default(),
+			encoder: EncoderEngine::default(),
 		}
 	}
 }

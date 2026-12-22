@@ -35,6 +35,7 @@ moonshine-bench [OPTIONS] <COMMAND>
 | `--warmup <N>` | `4` | Seconds to discard before recording stats |
 | `--hdr` | off | Enable HDR mode |
 | `--yuv444` | off | Encode with full chroma resolution (4:4:4) |
+| `--encoder <auto|vulkan|nvenc>` | `auto` | The engine that encodes H.265 and AV1, as `stream.video.encoder` |
 | `--decode-check` | off | Check data-shard completeness over loopback and decode sampled PyroWave frames |
 | `--dump-frame <FILE>` | none | Write the last frame the decode check decoded to a Y4M file (needs `--codec pyrowave`, not with `--matrix`) |
 | `--verbose` | off | Print per-frame stats instead of periodic summary |

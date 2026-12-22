@@ -2817,11 +2817,11 @@ dependencies = [
 [[package]]
 name = "pixelforge"
 version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c18b0b4f9aea0273b778e5d9d02242a979a4db469689b9313b33fd1f0992b96f"
+source = "git+https://github.com/lutyjj/pixelforge?rev=5796886cc238492d8cc65bfbf9968898555ff735#5796886cc238492d8cc65bfbf9968898555ff735"
 dependencies = [
  "futures-channel",
  "futures-core",
+ "libloading",
  "pixelforge-ash",
  "thiserror 2.0.19",
  "tracing",

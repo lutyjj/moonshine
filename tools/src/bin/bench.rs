@@ -23,7 +23,7 @@ use moonshine::session::stream::control::ControlStreamConfig;
 use moonshine::session::stream::video::VideoChromaSampling;
 use moonshine::session::stream::video::VideoDynamicRange;
 use moonshine::session::stream::video::VideoFormat;
-use moonshine::session::stream::video::VideoStreamConfig;
+use moonshine::session::stream::video::{EncoderEngine, VideoStreamConfig};
 use moonshine::session::stream::video::VideoStreamContext;
 use moonshine::session::stream::video::{FrameStats, StreamEvent};
 use tokio::signal;
@@ -76,6 +76,10 @@ struct Args {
 	/// Encode with full chroma resolution (4:4:4).
 	#[arg(long)]
 	yuv444: bool,
+
+	/// The engine that encodes H.265 and AV1, as `stream.video.encoder`.
+	#[arg(long, default_value = "auto", value_parser = ["auto", "vulkan", "nvenc"])]
+	encoder: String,
 
 	/// Reassemble received data shards and check frame completeness.
 	/// Sample PyroWave decoding; FEC recovery is not performed.
@@ -715,6 +719,11 @@ async fn run_benchmark(
 		// not disturb a Moonshine server (and its session) of the same user.
 		VideoStreamConfig {
 			port: 0,
+			encoder: match args.encoder.as_str() {
+				"vulkan" => EncoderEngine::Vulkan,
+				"nvenc" => EncoderEngine::Nvenc,
+				_ => EncoderEngine::Auto,
+			},
 			..Default::default()
 		},
 		AudioStreamConfig {

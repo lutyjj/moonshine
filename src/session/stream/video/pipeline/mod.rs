@@ -827,6 +827,7 @@ impl VideoPipelineInner {
 			Codec::AV1 => EncodeConfig::av1(ctx.width, ctx.height),
 		}
 		.with_encoder_tuning_mode(EncoderTuningMode::LowLatency)
+		.with_backend(self.config.encoder.into())
 		.with_chroma_format(pixel_format)
 		.with_bit_depth(bit_depth)
 		.with_source(Source::Rgb(RgbSource::new(RgbFormat::BGRx, source)))
