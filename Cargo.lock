@@ -509,7 +509,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "shlex",
- "syn 2.0.119",
+ "syn 3.0.3",
 ]
 
 [[package]]
@@ -2816,9 +2816,9 @@ dependencies = [
 
 [[package]]
 name = "pixelforge"
-version = "0.15.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "430e38cd4f6cc2339151794e6f9c76d6207759623a98a0a1acea8c2e645a697e"
+checksum = "c18b0b4f9aea0273b778e5d9d02242a979a4db469689b9313b33fd1f0992b96f"
 dependencies = [
  "futures-channel",
  "futures-core",
