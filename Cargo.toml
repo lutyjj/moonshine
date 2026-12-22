@@ -59,7 +59,7 @@ network-interface = "2.0.5"
 notify-rust = "4.17.0"
 open = "5.3.5"
 opus = "0.3.1"
-pixelforge = { git = "https://github.com/lutyjj/pixelforge", rev = "5796886cc238492d8cc65bfbf9968898555ff735", features = ["dmabuf", "pyrowave", "nvenc"] }
+pixelforge = { git = "https://github.com/lutyjj/pixelforge", rev = "13409d33459623df1ea352ecdcf1549d71b568d0", features = ["dmabuf", "pyrowave", "nvenc"] }
 pyrowave = { workspace = true, features = ["dmabuf"] }
 pulseaudio = "0.3.1"
 rcgen = "0.14.8"
