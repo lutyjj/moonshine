@@ -2817,7 +2817,7 @@ dependencies = [
 [[package]]
 name = "pixelforge"
 version = "0.16.0"
-source = "git+https://github.com/lutyjj/pixelforge?rev=1d3a61eecfdac72df356732d6d4d7445c1e4a4bd#1d3a61eecfdac72df356732d6d4d7445c1e4a4bd"
+source = "git+https://github.com/lutyjj/pixelforge?rev=649162cf427c51ebd2cca2b8dd64561ed55b1b6d#649162cf427c51ebd2cca2b8dd64561ed55b1b6d"
 dependencies = [
  "futures-channel",
  "futures-core",
